@@ -195,6 +195,24 @@ public class InputControlsView extends View {
         invalidate(rect.left, rect.top, rect.right, rect.bottom);
     }
 
+    // Redrawing the overlay competes with the game for the GPU; 30 Hz is enough for a thumb.
+    private static final long STICK_REDRAW_INTERVAL_MS = 33;
+    private long lastStickRedrawMs;
+    private boolean stickRedrawPending;
+    private final Runnable stickRedraw = () -> {
+        stickRedrawPending = false;
+        lastStickRedrawMs = android.os.SystemClock.uptimeMillis();
+        invalidate();
+    };
+
+    public void invalidateStick() {
+        if (stickRedrawPending) return;
+        stickRedrawPending = true;
+        long wait = lastStickRedrawMs + STICK_REDRAW_INTERVAL_MS - android.os.SystemClock.uptimeMillis();
+        if (wait <= 0) stickRedraw.run();
+        else postDelayed(stickRedraw, wait);
+    }
+
     public int getSnappingSize() {
         return snappingSize;
     }
@@ -468,6 +486,8 @@ public class InputControlsView extends View {
 
     @Override
     protected void onDetachedFromWindow() {
+        removeCallbacks(stickRedraw);
+        stickRedrawPending = false;
         if (mouseMoveTimer != null) {
             mouseMoveTimer.cancel();
             mouseMoveTimer = null;
@@ -523,11 +543,6 @@ public class InputControlsView extends View {
             float value = joystickValues[i];
             if (Math.abs(value) > ControlElement.STICK_DEAD_ZONE) {
                 byte sign = Mathf.sign(value);
-                int oppositeKeyCode = ExternalControllerBinding.getKeyCodeForAxis(JOYSTICK_AXES[i], (byte) -sign);
-                ExternalControllerBinding oppositeBinding = controller.getControllerBinding(oppositeKeyCode);
-                if (oppositeBinding != null) {
-                    handleInputEvent(controller, oppositeBinding.getBinding(), false, 0, false);
-                }
                 int keyCode = ExternalControllerBinding.getKeyCodeForAxis(JOYSTICK_AXES[i], sign);
                 ExternalControllerBinding controllerBinding = controller.getControllerBinding(keyCode);
                 if (controllerBinding != null) {
@@ -591,8 +606,22 @@ public class InputControlsView extends View {
             // Retrieve the associated controller for this event
             ExternalController controller = profile.getController(event.getDeviceId());
 
-            if (controller != null && controller.getControllerBindingCount() > 0
-                    && controller.updateStateFromMotionEvent(event)) {
+            if (controller != null && controller.updateStateFromMotionEvent(event)) {
+                // Process L2 and R2 button bindings
+                ExternalControllerBinding controllerBinding;
+
+                // L2 button
+                controllerBinding = controller.getControllerBinding(KeyEvent.KEYCODE_BUTTON_L2);
+                if (controllerBinding != null) {
+                    handleInputEvent(controller, controllerBinding.getBinding(), controller.state.isPressed(ExternalController.IDX_BUTTON_L2));
+                }
+
+                // R2 button
+                controllerBinding = controller.getControllerBinding(KeyEvent.KEYCODE_BUTTON_R2);
+                if (controllerBinding != null) {
+                    handleInputEvent(controller, controllerBinding.getBinding(), controller.state.isPressed(ExternalController.IDX_BUTTON_R2));
+                }
+
                 Log.d("InputEvent", "Event source: " + event.getSource());
                 Log.d("InputEvent", "Device ID: " + event.getDeviceId());
                 Log.d("InputEvent", "Action: " + event.getAction());
@@ -1021,15 +1050,16 @@ public class InputControlsView extends View {
         if (id <= 0) return null;
         Bitmap cached = icons.get(id);
         if (cached == null) {
-            for (File dir : com.winlator.cmod.ControlsEditorActivity.getCustomIconsDirs(getContext())) {
-                File overrideFile = new File(dir, "override_" + id + ".png");
-                if (overrideFile.isFile()) {
-                    cached = BitmapFactory.decodeFile(overrideFile.getAbsolutePath());
-                    if (cached != null) {
-                        android.util.Log.i("Icons", "Using custom override for built-in icon " + id);
-                        icons.put(id, cached);
-                        return cached;
-                    }
+            File overrideFile = new File(
+                android.os.Environment.getExternalStorageDirectory(),
+                "winlator/custom_icons/override_" + id + ".png"
+            );
+            if (overrideFile.exists()) {
+                cached = BitmapFactory.decodeFile(overrideFile.getAbsolutePath());
+                if (cached != null) {
+                    android.util.Log.i("Icons", "Using custom override for built-in icon " + id);
+                    icons.put(id, cached);
+                    return cached;
                 }
             }
             Context context = getContext();
