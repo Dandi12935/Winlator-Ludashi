@@ -582,14 +582,6 @@ public class ControlElement {
         inputControlsView.invalidateElement(dirtyRect);
     }
 
-    private void invalidateDynamicThumb(float oldX, float oldY, float newX, float newY) {
-        int pad = (int)(getDynamicStickRadiusPixels() * 0.5f) + 4;
-        inputControlsView.invalidate((int)Math.floor(Math.min(oldX, newX)) - pad,
-                (int)Math.floor(Math.min(oldY, newY)) - pad,
-                (int)Math.ceil(Math.max(oldX, newX)) + pad,
-                (int)Math.ceil(Math.max(oldY, newY)) + pad);
-    }
-
     private void setupPaint(Paint paint, Paint.Style style, int color, float strokeWidth) {
         paint.setStyle(style);
         paint.setColor(color);
@@ -1192,7 +1184,7 @@ public class ControlElement {
                     redraw = Math.abs(dynamicThumbX - visualX) >= 0.5f ||
                              Math.abs(dynamicThumbY - visualY) >= 0.5f;
                     if (redraw) {
-                        invalidateDynamicThumb(dynamicThumbX, dynamicThumbY, visualX, visualY);
+                        inputControlsView.invalidateStick();
                         dynamicThumbX = visualX;
                         dynamicThumbY = visualY;
                     }
@@ -1244,7 +1236,7 @@ public class ControlElement {
                         this.states[i] = state;
                     }
                 }
-                if (redraw && type == Type.STICK) invalidateSelf();
+                if (redraw && type == Type.STICK) inputControlsView.invalidateStick();
                 return true;
             }
             else if (type == Type.TRACKPAD) {

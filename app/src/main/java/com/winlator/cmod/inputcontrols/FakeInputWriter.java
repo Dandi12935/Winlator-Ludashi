@@ -8,6 +8,10 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 
 public class FakeInputWriter {
     private static final String TAG = "FakeInputWriter";
@@ -68,6 +72,19 @@ public class FakeInputWriter {
     private long batchSec;
     private long batchUsec;
 
+    // Stick-only updates are capped (~125 Hz) so a moving analog does not wake the game
+    // for every touch sample. Buttons, triggers, D-pad and re-centering are never delayed.
+    static final long STICK_INTERVAL_NS = 8_000_000L;
+    private static final ScheduledExecutorService STICK_FLUSHER =
+            Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "fakeinput-stick");
+                t.setDaemon(true);
+                return t;
+            });
+    private long lastStickWriteNs = System.nanoTime() - STICK_INTERVAL_NS;
+    private final int[] pendingSticks = new int[4];
+    private ScheduledFuture<?> pendingFlush;
+
     public FakeInputWriter(String fakeInputPath, int slot) {
         this.eventFile = new File(fakeInputPath, "event" + slot);
         this.buffer = ByteBuffer.allocateDirect(BUFFER_SIZE);
@@ -98,7 +115,73 @@ public class FakeInputWriter {
         }
     }
 
+    private void cancelPendingSticks() {
+        if (pendingFlush != null) {
+            pendingFlush.cancel(false);
+            pendingFlush = null;
+        }
+    }
+
+    private synchronized void flushPendingSticks() {
+        // Null means a newer write or close() already replaced this update.
+        if (pendingFlush == null || !isOpen)
+            return;
+        pendingFlush = null;
+        buffer.clear();
+        hasChanges = false;
+        captureBatchTimestamp();
+        writeSticks(pendingSticks[0], pendingSticks[1], pendingSticks[2], pendingSticks[3]);
+        commit();
+    }
+
+    private void writeSticks(int lx, int ly, int rx, int ry) {
+        if (lx == prevThumbLX && ly == prevThumbLY && rx == prevThumbRX && ry == prevThumbRY)
+            return;
+        if (lx != prevThumbLX) {
+            prevThumbLX = lx;
+            writeEvent(EV_ABS, ABS_X, lx);
+        }
+        if (ly != prevThumbLY) {
+            prevThumbLY = ly;
+            writeEvent(EV_ABS, ABS_Y, ly);
+        }
+        if (rx != prevThumbRX) {
+            prevThumbRX = rx;
+            writeEvent(EV_ABS, ABS_RX, rx);
+        }
+        if (ry != prevThumbRY) {
+            prevThumbRY = ry;
+            writeEvent(EV_ABS, ABS_RY, ry);
+        }
+        lastStickWriteNs = System.nanoTime();
+    }
+
+    private void commit() {
+        if (!hasChanges)
+            return;
+        writeEvent(EV_SYN, SYN_REPORT, 0);
+        buffer.flip();
+        try {
+            channel.write(buffer);
+        } catch (IOException e) {
+            Log.e(TAG, "Write error: " + e.getMessage());
+        }
+    }
+
+    private boolean digitalOrTriggerChanged(GamepadState state) {
+        for (int i = 0; i < 10; i++) {
+            if (prevButtonStates[i] != state.isPressed((byte) i))
+                return true;
+        }
+        int hatX = state.dpad[3] ? -1 : (state.dpad[1] ? 1 : 0);
+        int hatY = state.dpad[0] ? -1 : (state.dpad[2] ? 1 : 0);
+        return hatX != prevHatX || hatY != prevHatY
+                || (int) (state.triggerL * 255) != prevTriggerL
+                || (int) (state.triggerR * 255) != prevTriggerR;
+    }
+
     public synchronized void close() {
+        cancelPendingSticks();
         if (channel != null) {
             try {
                 channel.close();
@@ -131,6 +214,7 @@ public class FakeInputWriter {
         if (!isOpen && !open())
             return;
 
+        cancelPendingSticks();
         buffer.clear();
         hasChanges = false;
         captureBatchTimestamp();
@@ -237,6 +321,26 @@ public class FakeInputWriter {
         if (!isOpen && !open())
             return;
 
+        int lx = (int) (state.thumbLX * 32767);
+        int ly = (int) (state.thumbLY * 32767);
+        int rx = (int) (state.thumbRX * 32767);
+        int ry = (int) (state.thumbRY * 32767);
+
+        boolean recentered = (lx == 0 && ly == 0 && (prevThumbLX != 0 || prevThumbLY != 0))
+                || (rx == 0 && ry == 0 && (prevThumbRX != 0 || prevThumbRY != 0));
+        long wait = STICK_INTERVAL_NS - (System.nanoTime() - lastStickWriteNs);
+        if (wait > 0 && !recentered && !digitalOrTriggerChanged(state)) {
+            // Keep only the newest position; it is always delivered when the interval ends.
+            pendingSticks[0] = lx;
+            pendingSticks[1] = ly;
+            pendingSticks[2] = rx;
+            pendingSticks[3] = ry;
+            if (pendingFlush == null)
+                pendingFlush = STICK_FLUSHER.schedule(this::flushPendingSticks, wait, TimeUnit.NANOSECONDS);
+            return;
+        }
+        cancelPendingSticks();
+
         buffer.clear();
         hasChanges = false;
         captureBatchTimestamp();
@@ -246,28 +350,7 @@ public class FakeInputWriter {
             writeButton(i, state.isPressed((byte) i));
         }
 
-        // Sticks
-        int lx = (int) (state.thumbLX * 32767);
-        int ly = (int) (state.thumbLY * 32767);
-        int rx = (int) (state.thumbRX * 32767);
-        int ry = (int) (state.thumbRY * 32767);
-
-        if (lx != prevThumbLX) {
-            prevThumbLX = lx;
-            writeEvent(EV_ABS, ABS_X, lx);
-        }
-        if (ly != prevThumbLY) {
-            prevThumbLY = ly;
-            writeEvent(EV_ABS, ABS_Y, ly);
-        }
-        if (rx != prevThumbRX) {
-            prevThumbRX = rx;
-            writeEvent(EV_ABS, ABS_RX, rx);
-        }
-        if (ry != prevThumbRY) {
-            prevThumbRY = ry;
-            writeEvent(EV_ABS, ABS_RY, ry);
-        }
+        writeSticks(lx, ly, rx, ry);
 
         // L2 and R2 (Triggers)
         int tl = (int) (state.triggerL * 255);
@@ -293,16 +376,7 @@ public class FakeInputWriter {
             writeEvent(EV_ABS, ABS_HAT0Y, hatY);
         }
 
-        // Detect Change else no need to write
-        if (hasChanges) {
-            writeEvent(EV_SYN, SYN_REPORT, 0);
-            buffer.flip();
-            try {
-                channel.write(buffer);
-            } catch (IOException e) {
-                Log.e(TAG, "Write error: " + e.getMessage());
-            }
-        }
+        commit();
     }
 
     public boolean isOpen() {
